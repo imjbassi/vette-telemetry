@@ -21,12 +21,11 @@ constexpr uint8_t kBodyRefusals = 3;  // refused full-size uploads in a row befo
 // backlog into small uploads, each with its own TLS handshake.
 constexpr bool bodyRelated(int code) { return (code >= 400 && code <= 599) || code == -4 || code == -5; }
 
-// The queue is sent oldest first, and an upload that fails is sent again unchanged. A
-// full segment is one 16 KB body, and nothing that large has gone through the real modem
-// and Worker yet. If such a body cannot get through, nothing newer would ever be
-// uploaded. So after three refusals in a row of a body larger than the fallback size,
-// uploads use the fallback size for the rest of the boot. The queue then hands a
-// segment out in pieces.
+// The queue is sent oldest first, and an upload that fails is sent again unchanged. If a
+// body cannot get through, nothing newer would ever be uploaded. Bodies are at most the
+// largest size the real modem took (UPLOAD_BODY_BYTES in config.h). Should that be refused
+// three times in a row, uploads use the fallback size for the rest of the boot. The queue
+// hands a segment out in pieces of either size.
 class UploadPolicy {
  public:
   UploadPolicy(size_t fullBytes, size_t smallBytes, uint32_t firstWaitMs, uint32_t maxWaitMs)

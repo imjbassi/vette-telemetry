@@ -4,10 +4,10 @@
 // ---- Identity ----
 // Written into byte 45 of every record. 0 = firmware from before this byte existed.
 // 2 = stage 1 (outage-proof queue, engine gate, install id). 3 = upload diagnostics, the
-// upload size test, the scan stops at the adapter, a fix keeps its satellite count. Raise
-// it with every flash that changes behavior, so the backend can tell which firmware wrote
-// a session.
-#define FW_BUILD             3
+// upload size test, the scan stops at the adapter, a fix keeps its satellite count. 4 =
+// uploads of at most 62 records, the largest body the size test got through. Raise it with
+// every flash that changes behavior, so the backend can tell which firmware wrote a session.
+#define FW_BUILD             4
 
 // Desk build with a scripted adapter and a scripted network (env atoms3-bench).
 #ifndef BENCH
@@ -50,13 +50,18 @@
 #define UPLOAD_MAX_WAIT_MS   300000 // ceiling for the wait after HTTP 400 to 599
 #define UPLOAD_MAX_POSTS     4      // POSTs per pass, so GNSS and signal keep being read
 #define NET_BEGIN_RETRY_MS   30000  // network bring-up is tried again this often until it works
-// One upload body. A segment file never holds more than this: 341 records. Not proven on
-// the real modem: on 2026-11-20 three 341-record uploads failed after an outage. The "u"
-// console command tests which sizes get through.
+// A segment file never holds more than this: 341 records. It is also the size of the upload
+// buffer, so the size test ("u" in the console) can still try every size. Uploads are
+// smaller: a segment goes out in pieces of UPLOAD_BODY_BYTES.
 #define MAX_UPLOAD_BYTES     16384
-// Body size after three refused larger uploads in a row, for the rest of the boot: 30
-// records. The largest upload that went through the real modem and Worker so far is 62
-// records (2,976 bytes, 2026-11-20).
+// Largest upload body: 62 records. The size test on the car on 2026-11-22, twice with the
+// same result: 30 and 62 records got 200 in about 3 s, 100 got 706 after 18 s, and 170, 250
+// and 341 got -5 after 21 s. The modem most likely never got all of a larger body:
+// net_modem.cpp writes it to the modem's serial port in one go, with no flow control, and
+// the modem waits 20 s for it. A larger cap is worse than slow: a body of about 100 records
+// ends in a 7xx code, which the fallback does not count, so it would be sent again forever.
+#define UPLOAD_BODY_BYTES    2976
+// Body size after three refused uploads in a row, for the rest of the boot: 30 records.
 #define UPLOAD_FALLBACK_BYTES 1440
 // Above this share of the LittleFS partition the oldest closed segments are deleted.
 #define QUEUE_MAX_PCT        80

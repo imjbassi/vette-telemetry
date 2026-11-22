@@ -7,17 +7,18 @@
 #include "config.h"
 #include "net_policy.h"
 
-static const size_t kFull = MAX_UPLOAD_BYTES;         // 16384
+static const size_t kFull = UPLOAD_BODY_BYTES;        // 2976, the largest upload
 static const size_t kSmall = UPLOAD_FALLBACK_BYTES;   // 1440
-static const size_t kSegment = 341 * 48;              // a full segment
 static const size_t kLive = 15 * 48;                  // a normal 15 s upload
 
 static netpol::UploadPolicy make() {
-  return netpol::UploadPolicy(MAX_UPLOAD_BYTES, UPLOAD_FALLBACK_BYTES, UPLOAD_PERIOD_MS * 2, UPLOAD_MAX_WAIT_MS);
+  return netpol::UploadPolicy(UPLOAD_BODY_BYTES, UPLOAD_FALLBACK_BYTES, UPLOAD_PERIOD_MS * 2, UPLOAD_MAX_WAIT_MS);
 }
 
-static_assert(UPLOAD_FALLBACK_BYTES % 48 == 0, "the fallback body is whole records");
-static_assert(UPLOAD_FALLBACK_BYTES <= 62 * 48, "no larger than the largest upload proven on the car");
+static_assert(UPLOAD_BODY_BYTES % 48 == 0 && UPLOAD_FALLBACK_BYTES % 48 == 0, "upload bodies are whole records");
+// The size test of 2026-11-22: 62 records went through every time, 100 never did.
+static_assert(UPLOAD_BODY_BYTES <= 62 * 48, "no larger than the largest upload proven on the car");
+static_assert(UPLOAD_FALLBACK_BYTES < UPLOAD_BODY_BYTES, "the fallback is smaller");
 static_assert(netpol::bodyRelated(400) && netpol::bodyRelated(413) && netpol::bodyRelated(503) && netpol::bodyRelated(599));
 static_assert(netpol::bodyRelated(-4) && netpol::bodyRelated(-5));
 static_assert(!netpol::bodyRelated(200) && !netpol::bodyRelated(399) && !netpol::bodyRelated(600));
@@ -67,10 +68,10 @@ static void acceptedUploadEndsTheWait() {
 static void fallbackToSmallBodies() {
   auto p = make();
   CHECK_EQ(p.bodyCap(), kFull);
-  CHECK(!p.onPost(kSegment, 503));
-  CHECK(!p.onPost(kSegment, 503));
+  CHECK(!p.onPost(kFull, 503));
+  CHECK(!p.onPost(kFull, 503));
   CHECK_EQ(p.bodyCap(), kFull);
-  CHECK(p.onPost(kSegment, 503));  // the third one switches
+  CHECK(p.onPost(kFull, 503));  // the third one switches
   CHECK(p.smallBodies());
   CHECK_EQ(p.bodyCap(), kSmall);
   // For the rest of the boot, whatever happens next.
@@ -81,14 +82,14 @@ static void fallbackToSmallBodies() {
 
   // The modem not taking the body counts the same (-4 and -5 from net::post()).
   auto m = make();
-  m.onPost(kSegment, -4);
-  m.onPost(kSegment, -5);
+  m.onPost(kFull, -4);
+  m.onPost(kFull, -5);
   CHECK(!m.smallBodies());
-  CHECK(m.onPost(kSegment, -4));
+  CHECK(m.onPost(kFull, -4));
   CHECK_EQ(m.bodyCap(), kSmall);
   CHECK_EQ(m.waitMs(), 0);  // no HTTP answer, so no extra wait before the small try
 
-  // Any body over the fallback size counts, not only a full segment.
+  // Any body over the fallback size counts, not only a full-size one.
   auto h = make();
   h.onPost(kSmall + 48, 500);
   h.onPost(kSmall + 48, 500);
@@ -100,28 +101,28 @@ static void noFallbackWithoutCause() {
   // Timeouts and network errors in weak coverage, however many.
   auto p = make();
   for (int i = 0; i < 50; i++) {
-    for (int code : {-7, 706, 715, -6, -3, -2, -1}) CHECK(!p.onPost(kSegment, code));
+    for (int code : {-7, 706, 715, -6, -3, -2, -1}) CHECK(!p.onPost(kFull, code));
   }
   CHECK_EQ(p.bodyCap(), kFull);
 
   // They do not hide refusals either: three refusals with timeouts in between still switch.
   auto mix = make();
-  mix.onPost(kSegment, 503);
-  mix.onPost(kSegment, -7);
-  mix.onPost(kSegment, 503);
-  mix.onPost(kSegment, -7);
+  mix.onPost(kFull, 503);
+  mix.onPost(kFull, -7);
+  mix.onPost(kFull, 503);
+  mix.onPost(kFull, -7);
   CHECK(!mix.smallBodies());
-  CHECK(mix.onPost(kSegment, 503));
+  CHECK(mix.onPost(kFull, 503));
 
   // An accepted large body starts the count again.
   auto r = make();
-  r.onPost(kSegment, 503);
-  r.onPost(kSegment, 503);
-  r.onPost(kSegment, 200);
-  r.onPost(kSegment, 503);
-  r.onPost(kSegment, 503);
+  r.onPost(kFull, 503);
+  r.onPost(kFull, 503);
+  r.onPost(kFull, 200);
+  r.onPost(kFull, 503);
+  r.onPost(kFull, 503);
   CHECK_EQ(r.bodyCap(), kFull);
-  CHECK(r.onPost(kSegment, 503));
+  CHECK(r.onPost(kFull, 503));
 
   // Refused small bodies say nothing about large ones: a server that is simply down
   // while only live uploads are waiting changes nothing.
@@ -130,10 +131,10 @@ static void noFallbackWithoutCause() {
   CHECK(!s.onPost(kSmall, 503));
   CHECK_EQ(s.bodyCap(), kFull);
   // And an accepted small body does not clear refusals of large ones.
-  s.onPost(kSegment, 503);
-  s.onPost(kSegment, 503);
+  s.onPost(kFull, 503);
+  s.onPost(kFull, 503);
   s.onPost(kLive, 200);
-  CHECK(s.onPost(kSegment, 503));
+  CHECK(s.onPost(kFull, 503));
 }
 
 // ---- upload diagnostics ----

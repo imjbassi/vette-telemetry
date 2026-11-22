@@ -21,9 +21,11 @@ static volatile bool g_activeMode = false;
 static uint8_t s_upBuf[MAX_UPLOAD_BYTES];
 // How large an upload may be and how long to wait after a refusal. See net_policy.h.
 // Changed by the net task only. The console reads it for the "s" printout.
-static netpol::UploadPolicy s_upPolicy(MAX_UPLOAD_BYTES, UPLOAD_FALLBACK_BYTES, UPLOAD_PERIOD_MS * 2, UPLOAD_MAX_WAIT_MS);
-static_assert(UPLOAD_FALLBACK_BYTES % sizeof(Record) == 0 && UPLOAD_FALLBACK_BYTES <= MAX_UPLOAD_BYTES,
-              "the fallback body is whole records and fits the buffer");
+static netpol::UploadPolicy s_upPolicy(UPLOAD_BODY_BYTES, UPLOAD_FALLBACK_BYTES, UPLOAD_PERIOD_MS * 2, UPLOAD_MAX_WAIT_MS);
+static_assert(UPLOAD_BODY_BYTES % sizeof(Record) == 0 && UPLOAD_FALLBACK_BYTES % sizeof(Record) == 0,
+              "upload bodies are whole records");
+static_assert(UPLOAD_FALLBACK_BYTES <= UPLOAD_BODY_BYTES && UPLOAD_BODY_BYTES <= MAX_UPLOAD_BYTES,
+              "the fallback is the smaller body, and both fit the buffer");
 // Why uploads failed, sent with the next upload that can carry it. It also decides when a try
 // goes without it, so the query can never stop uploads. See net_policy.h.
 // Net task only. The console reads two counters for the "s" printout.
@@ -78,9 +80,9 @@ static int uploadPass(bool& more) {
 }
 
 // The "u" console command: which body sizes get through the real modem and Worker. On
-// 2026-11-20 three 341-record uploads failed after an outage, and nothing over 62 records
-// has gone through yet. Zero-filled bodies hold no records, so the Worker stores nothing
-// from them but a line in the upload log (marked by p=1). Uploads wait while it runs.
+// 2026-11-22 the largest was 62 records (UPLOAD_BODY_BYTES in config.h). Zero-filled bodies
+// hold no records, so the Worker stores nothing from them but a line in the upload log
+// (marked by p=1). Uploads wait while it runs.
 static void sizeTest() {
   static const uint16_t kRecs[] = {30, 62, 100, 170, 250, 341};
   // The upload diagnostics follow the data link through the test, as the net task would.

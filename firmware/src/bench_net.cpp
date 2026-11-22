@@ -83,10 +83,10 @@ static Phase phaseNow() {
   return Phase::Up;
 }
 
-// The first round drains its backlog in full-size uploads. From the second round on the
-// "server" answers 503 to every body over the fallback size, the way a modem or Worker
-// limit on large uploads would. The upload loop must switch to small uploads after
-// three refusals and still drain everything.
+// The first round drains its backlog in full-size uploads (UPLOAD_BODY_BYTES). From the
+// second round on the "server" answers 503 to every body over the fallback size, the way a
+// modem or Worker limit on large uploads would. The upload loop must switch to small
+// uploads after three refusals and still drain everything.
 static bool refusesLargeBodies() { return millis() - s_t0 >= kRoundMs; }
 
 bool begin() {

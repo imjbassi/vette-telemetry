@@ -125,7 +125,7 @@ bool begin() {
   s_fsTotal = LittleFS.totalBytes();
   segq::Config cfg;
   cfg.recBytes = sizeof(Record);
-  cfg.segRecords = MAX_UPLOAD_BYTES / sizeof(Record);  // 341, one upload body
+  cfg.segRecords = MAX_UPLOAD_BYTES / sizeof(Record);  // 341, uploaded in pieces of UPLOAD_BODY_BYTES
   cfg.flushEvery = FLUSH_EVERY;
   cfg.capBytes = s_fsTotal / 100 * QUEUE_MAX_PCT;
   {
