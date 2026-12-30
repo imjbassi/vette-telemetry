@@ -5,6 +5,7 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <time.h>
+#include "tls_ca.h"
 #include "secrets.h"
 
 namespace net {
@@ -26,21 +27,34 @@ bool begin() {
   return true;
 }
 
-bool ready() { return WiFi.status() == WL_CONNECTED; }
+// A link alone is not enough to upload: TLS verifies the server certificate against the
+// pinned roots, and that check needs a sane clock. SNTP starts in begin(), and ready()
+// only comes true once the time is set. No clock, no upload: a certificate it cannot check
+// is not one it should trust.
+static bool linkUp() { return WiFi.status() == WL_CONNECTED; }
+bool ready() { return linkUp() && time(nullptr) > 1700000000; }
 
 void service() {
   if (strlen(WIFI_SSID) == 0) return;
-  if (!ready() && millis() - s_lastTry > 15000) { WiFi.reconnect(); s_lastTry = millis(); }
+  if (!linkUp() && millis() - s_lastTry > 15000) { WiFi.reconnect(); s_lastTry = millis(); }
   time_t now = time(nullptr);
   if (now > 1700000000 && epochBase() == 0) state::setEpochNow((uint32_t)now);
+  if (linkUp() && now <= 1700000000) {
+    // Without the time, certificate validity cannot be checked. Say it once a minute.
+    static uint32_t lastSaid = 0;
+    if (millis() - lastSaid > 60000) {
+      lastSaid = millis();
+      Serial.println("[wifi] waiting for SNTP time before TLS uploads");
+    }
+  }
   int rssi = WiFi.RSSI();  // map dBm to a CSQ-like 0..31 scale
-  state::csq = ready() ? (uint8_t)constrain((rssi + 113) / 2, 0, 31) : 99;
+  state::csq = linkUp() ? (uint8_t)constrain((rssi + 113) / 2, 0, 31) : 99;
 }
 
 int checkBackend() {
   if (!ready()) return -1;
   WiFiClientSecure tls;
-  tls.setInsecure();
+  tls.setCACert(tls_ca::kWifiCaBundlePem);  // verification on, pinned roots; fail closed
   HTTPClient http;
   if (!http.begin(tls, String("https://") + INGEST_HOST + "/health")) return -2;
   http.setTimeout(15000);
@@ -52,7 +66,7 @@ int checkBackend() {
 int post(const uint8_t* body, size_t len, const char* query) {
   if (!ready()) return -1;
   WiFiClientSecure tls;
-  tls.setInsecure();  // desk testing only. The modem path is the production path.
+  tls.setCACert(tls_ca::kWifiCaBundlePem);  // verification on, pinned roots; fail closed
   HTTPClient http;
   String url = String("https://") + INGEST_HOST + INGEST_PATH + query;
   if (!http.begin(tls, url)) return -2;

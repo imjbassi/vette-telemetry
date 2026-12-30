@@ -495,6 +495,44 @@ function pageId(text: string): string {
 const PAGE_ID = pageId(page);
 const PAGE = page.replace("__PAGE_ID__", PAGE_ID);
 
+// Content-Security-Policy for the page. It has one inline script, and its hash is computed
+// from the final PAGE text (the __PAGE_ID__ replacement above changes the script), so the
+// policy can forbid every other inline script. Leaflet is the only external script and
+// style: it comes from unpkg with SRI and is named here. Inline style attributes and the
+// <style> block are used throughout the page, so style-src keeps 'unsafe-inline'; scripts
+// never get it. The map tiles are images from OpenStreetMap. Everything else, including
+// fetch targets and fonts, stays same-origin.
+function inlineScriptHash(html: string): Promise<string | null> {
+  const m = /<script>([\s\S]*?)<\/script>/.exec(html);
+  if (!m) return Promise.resolve(null);
+  return crypto.subtle.digest("SHA-256", new TextEncoder().encode(m[1])).then((d) => {
+    let bin = "";
+    for (const b of new Uint8Array(d)) bin += String.fromCharCode(b);
+    return "sha256-" + btoa(bin);
+  });
+}
+let pageCsp: Promise<string> | null = null;
+function cspForPage(): Promise<string> {
+  if (!pageCsp) {
+    pageCsp = inlineScriptHash(PAGE).then((hash) => {
+      const scriptSrc = hash ? `'self' '${hash}' https://unpkg.com` : "'self' https://unpkg.com";
+      return [
+        "default-src 'self'",
+        `script-src ${scriptSrc}`,
+        "style-src 'self' 'unsafe-inline' https://unpkg.com",
+        "img-src 'self' data: blob: https://tile.openstreetmap.org https://unpkg.com",
+        "connect-src 'self'",
+        "font-src 'self'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "form-action 'none'",
+        "frame-ancestors 'none'",
+      ].join("; ");
+    });
+  }
+  return pageCsp;
+}
+
 // The text a failed request answers with, which the page shows. Only D1's two daily limits get a
 // sentence of their own, matched on their documented wording ("Your account has exceeded D1's
 // free tier daily row read limit." and the same with write). Anything else, an overload or a
@@ -520,6 +558,7 @@ export async function handleDash(req: Request, env: Env, rest: string, base: str
         "Referrer-Policy": "strict-origin",
         "X-Robots-Tag": "noindex",
         "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": await cspForPage(),
       },
     });
   }

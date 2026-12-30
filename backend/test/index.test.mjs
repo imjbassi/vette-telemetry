@@ -184,6 +184,23 @@ test("the dashboard and the connector open only under their secret paths, and th
   }
   const html = await page.text();
   assert.ok(html.includes('<meta name="referrer" content="strict-origin">'));
+  // The page forbids everything not named, and never allows inline script without its hash.
+  const csp = page.headers.get("Content-Security-Policy") ?? "";
+  assert.match(csp, /(^|; )default-src 'self'/);
+  assert.match(csp, /frame-ancestors 'none'/);
+  assert.match(csp, /base-uri 'none'/);
+  assert.match(csp, /form-action 'none'/);
+  assert.match(csp, /object-src 'none'/);
+  assert.match(csp, /script-src [^;]*https:\/\/unpkg\.com/);
+  assert.doesNotMatch(csp, /script-src[^;]*'unsafe-inline'/);
+  // The inline script hash matches the page as served, after __PAGE_ID__ is filled in.
+  const inline = /<script>([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(inline, "the page has one inline script");
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(inline[1]));
+  assert.ok(csp.includes(`'sha256-${Buffer.from(digest).toString("base64")}'`), "CSP hashes the inline script");
+  // Leaflet really is the unpkg asset and both tags keep their integrity attributes.
+  assert.match(html, /<script src="https:\/\/unpkg\.com\/leaflet@1\.9\.4\/dist\/leaflet\.js"\s+integrity="sha256-[A-Za-z0-9+/=]+" crossorigin="">/);
+  assert.match(html, /<link rel="stylesheet" href="https:\/\/unpkg\.com\/leaflet@1\.9\.4\/dist\/leaflet\.css"\s+integrity="sha256-[A-Za-z0-9+/=]+" crossorigin="">/);
   assert.equal((await send("/dash/test-dash-secret/api/status", env, "POST")).status, 405);
   const api = await send("/dash/test-dash-secret/api/status");
   assert.equal(api.status, 200);

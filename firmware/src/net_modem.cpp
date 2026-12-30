@@ -6,6 +6,7 @@
 #include "coord.h"
 #include "net_policy.h"
 #include "secrets.h"
+#include "tls_ca.h"
 
 #define MODEM Serial1
 
@@ -14,8 +15,9 @@ namespace net {
 static bool s_ready = false;
 static bool s_uartUp = false;    // MODEM.begin() has run. begin() can be called again.
 static bool s_settingsFresh = false;  // settings were applied since the modem last answered begin()
+static bool s_tlsReady = false;  // CA uploaded and authmode=1 accepted. Uploads wait for this.
 static netpol::RestartWatch s_restart;  // notices a modem that restarted by its echo. See net_policy.h
-static uint32_t s_lastGnss = 0, s_lastCsq = 0, s_lastClk = 0, s_lastReg = 0;
+static uint32_t s_lastGnss = 0, s_lastCsq = 0, s_lastClk = 0, s_lastReg = 0, s_lastTls = 0;
 
 static String readLine(uint32_t deadline) {
   String line;
@@ -42,7 +44,14 @@ static String at(const String& cmd, uint32_t timeoutMs = 2000, const char* expec
   while ((int32_t)(deadline - millis()) > 0) {
     String l = readLine(deadline);
     if (!l.length()) continue;
-    if (l == cmd) { s_restart.onEcho(); continue; }  // echo: ATE0 not sent yet, or lost in a modem restart
+    if (l == cmd) {
+      // Echo: ATE0 not sent yet, or lost in a modem restart. A restarted modem has forgotten
+      // the TLS context (it comes back with authmode 0, no verification), so uploads are
+      // switched off until applyTlsAndGnss() has configured it again.
+      s_restart.onEcho();
+      s_tlsReady = false;
+      continue;
+    }
     all += l; all += '\n';
     if (l.startsWith(expect)) { good = true; break; }
     if (l.indexOf("ERROR") >= 0) break;
@@ -86,25 +95,95 @@ static void applyBasics() {
   atOk("AT+CMEE=2");
 }
 
+// ---- Root CA provisioning ----
+// Server-certificate verification needs the issuing root on the modem. It lives in the
+// modem's filesystem and survives reboots; flash a new firmware if the root changes
+// (tls_ca.h names the current one and how to check). at() cannot drive the upload:
+// AT+CCERTDOWN answers with a bare '>' (no newline) and then takes exactly len bytes, with
+// each PEM line ended by LF only.
+static bool certListed(const char* name) {
+  String r = at("AT+CCERTLIST", 3000);
+  return r.indexOf(String("\"") + name + "\"") >= 0;
+}
+
+static bool uploadCaFile(const char* name, const char* pem, size_t len) {
+  while (MODEM.available()) MODEM.read();
+  String cmd = String("AT+CCERTDOWN=\"") + name + "\"," + (unsigned long)len;
+  MODEM.print(cmd);
+  MODEM.print("\r");
+  uint32_t deadline = millis() + 5000;
+  bool prompt = false;
+  while ((int32_t)(deadline - millis()) > 0) {
+    while (MODEM.available()) {
+      if ((char)MODEM.read() == '>') { prompt = true; break; }
+    }
+    if (prompt) break;
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+  if (!prompt) {
+    Serial.println("[modem] no prompt for AT+CCERTDOWN");
+    return false;
+  }
+  MODEM.write((const uint8_t*)pem, len);
+  String all;
+  deadline = millis() + 15000;
+  bool ok = false;
+  while ((int32_t)(deadline - millis()) > 0) {
+    String l = readLine(deadline);
+    if (!l.length()) continue;
+    all += l; all += '\n';
+    if (l == cmd) continue;  // echo, if ATE0 was lost
+    if (l.startsWith("OK")) { ok = true; break; }
+    if (l.indexOf("ERROR") >= 0) break;
+  }
+  if (!ok) Serial.printf("[modem] CA upload failed: %s\n", all.c_str());
+  return ok;
+}
+
+static bool ensureModemCa() {
+  if (certListed(tls_ca::kModemCaFile)) return true;
+  Serial.printf("[modem] uploading CA %s (%u bytes)\n", tls_ca::kModemCaFile,
+                (unsigned)(sizeof(tls_ca::kModemCaPem) - 1));
+  if (!uploadCaFile(tls_ca::kModemCaFile, tls_ca::kModemCaPem, sizeof(tls_ca::kModemCaPem) - 1)) return false;
+  if (!certListed(tls_ca::kModemCaFile)) {
+    Serial.println("[modem] CA upload not listed; TLS cannot be verified");
+    return false;
+  }
+  return true;
+}
+
 // TLS context and GNSS power. The modem does not keep these across a reset.
-// True when the modem took the GNSS power command. One that is still starting up does not.
+// TLS context 0 for the modem's HTTP stack: any TLS version, server certificate
+// verification against the pinned GTS Root R4 (authmode 1 = server authentication, needs
+// the CA file), SNI on (Cloudflare needs it), and certificate validity dates checked
+// against the modem clock (ignorelocaltime 0; the clock comes from NITZ/GNSS via
+// AT+CTZU=1 and AT+CCLK). Any refused setting or a failed CA upload leaves s_tlsReady
+// false, and net::ready() keeps uploads off until the next attempt succeeds. There is no
+// insecure fallback.
+//
+// Returns true only when GNSS power and TLS are both configured. The caller uses that to
+// decide whether to try again, so a TLS failure is retried instead of being forgotten.
 static bool applyTlsAndGnss() {
-  // TLS context 0 for the modem's HTTP stack: any TLS version, send SNI (Cloudflare needs
-  // it), no server certificate check, and do not reject certs because the clock is unset.
-  // Same trust level as the WiFi path's setInsecure(). Failures here are not fatal.
+  bool tls = ensureModemCa();
   const char* ssl[] = {
       "AT+CSSLCFG=\"sslversion\",0,4",
-      "AT+CSSLCFG=\"authmode\",0,0",
+      "AT+CSSLCFG=\"authmode\",0,1",
+      "AT+CSSLCFG=\"cacert\",0,\"vette_gtsr4.pem\"",
       "AT+CSSLCFG=\"enableSNI\",0,1",
-      "AT+CSSLCFG=\"ignorelocaltime\",0,1",
+      "AT+CSSLCFG=\"ignorelocaltime\",0,0",
   };
   for (auto* c : ssl) {
-    if (!atOk(c)) Serial.printf("[modem] %s not accepted\n", c);
+    if (!atOk(c)) {
+      Serial.printf("[modem] %s not accepted\n", c);
+      tls = false;
+    }
   }
+  s_tlsReady = tls;
+  if (!tls) Serial.println("[modem] TLS verification is not configured; uploads stay off");
 
   bool gnss = atOk("AT+CGNSSPWR=1", 5000);
   if (!gnss) Serial.println("[modem] GNSS power-on not accepted");
-  return gnss;
+  return gnss && tls;
 }
 
 // Echo off, clock update, TLS and GNSS once more, for a modem that may have forgotten them.
@@ -148,13 +227,16 @@ bool begin() {
   }
 
   applyTlsAndGnss();
+  s_lastTls = millis();
   s_settingsFresh = true;
   s_restart.clear();  // the first AT of a fresh modem is echoed. Everything was set after it.
   s_lastReg = 0;
   return true;
 }
 
-bool ready() { return s_ready; }
+// Both the data link and verified-TLS setup are needed. A link with the modem's default
+// (unverified) TLS context is not a usable upload path.
+bool ready() { return s_ready && s_tlsReady; }
 
 static void readCsqNow() {
   String r = at("AT+CSQ");  // +CSQ: 20,99
@@ -280,13 +362,28 @@ void service() {
   // A modem that restarted while the data link looks up is only noticed here. Without
   // this, uploads could go on with the modem's defaults and GNSS would stay off.
   if (s_restart.due(now)) reapplySettings("the modem restarted");
+  // A TLS setup that failed at begin() (CA upload refused, modem busy) gets another go
+  // without waiting for a restart echo.
+  if (!s_tlsReady && now - s_lastTls > 10000) {
+    s_lastTls = now;
+    Serial.println("[modem] TLS setup failed earlier, retrying");
+    applyTlsAndGnss();
+  }
   if (now - s_lastGnss > GNSS_PERIOD_MS) { s_lastGnss = now; readGnss(); }
   if (now - s_lastCsq > 30000) { s_lastCsq = now; readCsq(); }
   if (epochBase() == 0 && now - s_lastClk > 10000) { s_lastClk = now; readClock(); }
 }
 
 int post(const uint8_t* body, size_t len, const char* query) {
-  if (!s_ready) return -1;
+  if (!s_ready || !s_tlsReady) return -1;
+  // A modem that restarted since the last command still carries s_tlsReady from before.
+  // One cheap AT probe exposes the echo a restart leaves (ATE0 lost) before any data goes
+  // out; at() clears s_tlsReady when it sees it. Fail closed and let service() re-apply.
+  atOk("AT");
+  if (!s_tlsReady) {
+    Serial.println("[modem] restart seen before upload; TLS settings are being re-applied");
+    return -1;
+  }
   at("AT+HTTPTERM");  // clear any stale session, ignore result
   if (!atOk("AT+HTTPINIT", 5000)) { s_ready = false; return -2; }
   int code = -3;
@@ -316,7 +413,9 @@ int post(const uint8_t* body, size_t len, const char* query) {
 // GET /health over the same HTTPS path the uploads use. Lets a desk test prove the TLS
 // and backend side before any car data exists.
 int checkBackend() {
-  if (!s_ready) return -1;
+  if (!s_ready || !s_tlsReady) return -1;
+  atOk("AT");
+  if (!s_tlsReady) return -1;
   at("AT+HTTPTERM");
   if (!atOk("AT+HTTPINIT", 5000)) return -2;
   int code = -3;

@@ -29,7 +29,7 @@ Copy `firmware/include/secrets.example.h` to `secrets.h` first (gitignored). `np
 
 ### Host tests and bench build
 
-- `node firmware/test/run-host-tests.mjs` compiles every `firmware/test/host/*.cpp` with the C++17 compiler on PATH (`g++`, `c++` or `clang++`) and runs it. No board and no PlatformIO needed. It covers the record layout against the golden record, the engine gate against timelines (`include/engine_gate.h`, plain C++17 with no Arduino headers), the flash queue (`include/seg_queue.h`), upload size and waits (`include/net_policy.h`), which scan result is the adapter (`include/ble_match.h`), the PID layer against a scripted adapter and GNSS coordinate parsing (`include/coord.h`).
+- `node firmware/test/run-host-tests.mjs` compiles every `firmware/test/host/*.cpp` with the C++17 compiler on PATH (`g++`, `c++` or `clang++`) and runs it. No board and no PlatformIO needed. It covers the record layout against the golden record, the engine gate against timelines (`include/engine_gate.h`, plain C++17 with no Arduino headers), the flash queue (`include/seg_queue.h`), upload size and waits (`include/net_policy.h`), which scan result is the adapter (`include/ble_match.h`), the PID layer against a scripted adapter, GNSS coordinate parsing (`include/coord.h`), and the shape and integrity of the pinned TLS roots (`include/tls_ca.h`).
 - The golden record is the same 48 bytes in the firmware host test and in the backend test. If one side changes the layout, its test fails.
 - `atoms3-bench` is the AtomS3 on the desk with no car, no CX and no network. A scripted adapter and a scripted network (`src/bench_*.cpp`) drive the real engine gate, PID layer, queue and upload code. Nothing leaves the board. The bench build keeps its records in its own queue folder, so a normal build flashed onto the same board later never uploads them.
 - The scripted car repeats a 10 minute cycle: parked on a charger, start, drive with a stretch near 12.6 V, a 50 s stop, restart, stop. It answers NO DATA for speed in the first 10 s of each drive. Speed is skipped, then comes back about 10 s later, and the console prints `[pid] 010D keeps returning NO DATA, skipped for 8 s` or a similar number.
@@ -38,7 +38,7 @@ Copy `firmware/include/secrets.example.h` to `secrets.h` first (gitignored). `np
 
 ### Flashing the car
 
-Firmware build 3 has run in the car since 2026-11-22, build 2 before it since 2026-11-19. Build 3 added upload diagnostics, the upload size test, an early end to the Bluetooth scan and the satellite count of a fix. Build 4 caps uploads at 62 records, the largest body the size test got through. Do both parts in order for every new build.
+Firmware build 3 has run in the car since 2026-11-22, build 2 before it since 2026-11-19. Build 3 added upload diagnostics, the upload size test, an early end to the Bluetooth scan and the satellite count of a fix. Build 4 caps uploads at 62 records, the largest body the size test got through. Build 5 turns on server-certificate verification on both upload paths and uploads the modem's root CA on first boot (see TLS below). Do both parts in order for every new build.
 
 **Bench run** on the desk AtomS3, with no CX:
 
@@ -64,7 +64,7 @@ Stop and find the cause on any of these:
 - a second protocol search
 - a second `[boot]` line, which means the board rebooted
 
-**At the car.** The Worker that keeps the upload diagnostics (build 3 on) is live since 2026-11-21, so step 2 of the deploy order is done. Build 4 needs nothing new from it. Any Worker since 2026-11-12 takes these uploads and only drops the diagnostics. Run these from `firmware/`.
+**At the car.** The Worker that keeps the upload diagnostics (build 3 on) is live since 2026-11-21, so step 2 of the deploy order is done. Build 5 needs nothing new from the ingest side, but deploy the dashboard/Worker changes of this tree first, then flash. Any Worker since 2026-11-12 takes these uploads and only drops the diagnostics. Run these from `firmware/`.
 
 1. Host tests and the bench run passed.
 2. Open the monitor on the old firmware: `pio device monitor -e sim7670g`. Note the CX address from its `seen <addr> "OBDLink ..."` or `[ble] connecting <addr>` line. The scan runs when the board connects, so the line may only show after a reset or a power cycle. Close the monitor.
@@ -76,11 +76,12 @@ Stop and find the cause on any of these:
 
 4. Flash with a plain upload: `pio run -e sim7670g -t upload -t monitor`. It keeps the stored pairing, so the CX needs no replug. Never erase and never run `uploadfs`. An erase wipes the CX pairing, the boot counter and the unsent queue, and the CX accepts a new pairing only in the first 5 minutes after it powers up. `uploadfs` wipes the unsent queue.
 5. The flash restarts the board before the monitor opens, so its first lines are gone. Press the board's reset button (or power-cycle it) once the monitor is up. A reset keeps the pairing and the queue. Then expect:
-   - `[boot] vette-telemetry fw 4, inst <n>, boot #<k>`
+   - `[boot] vette-telemetry fw 5, inst <n>, boot #<k>`
    - `[ble] scan stopped at the adapter after <n> ms`, then `seen <addr> "OBDLink ..." ... [paired]` and `[ble] connecting <addr> (paired address)`, with the address from step 2. Without the first line the scan ran its full 5 s, which is fine, only slower.
    - the first `[up] ... -> 200 in <ms>ms, with ?f=<n>&g=<s>&d=<s>&b=1...`: how long the modem took to get a data link (`d`), and the tries that failed before it (`f`)
-   - `s` prints `[id] fw 4, inst <n>, boot <k>, session ...`, then the gate, network and upload state
-6. The dashboard's Logs view shows a session `<inst>-<k>` with build 4, and under its first upload a line `First upload after power-up, ...`. When a try failed and the next one went through without the report, the line is under the upload after that and starts `The upload before this one went through without this report`.
+   - `s` prints `[id] fw 5, inst <n>, boot <k>, session ...`, then the gate, network and upload state
+   - on the first boot where the modem does not already have the CA, `[modem] uploading CA vette_gtsr4.pem (765 bytes)`, followed by `[up] backend reachable (HTTP 200)`. The CA is stored on the modem and survives reboots, so later boots skip the upload. `[modem] TLS verification is not configured; uploads stay off` means a TLS setting or the CA upload was refused: nothing is uploaded until it succeeds. `[up] backend NOT reachable (HTTP ...)` or a 7xx upload code with the certificate configured means the certificate, clock or clock-dependent validity check failed; do not treat the build as verified until the backend line says `reachable`.
+6. The dashboard's Logs view shows a session `<inst>-<k>` with build 5, and under its first upload a line `First upload after power-up, ...`. When a try failed and the next one went through without the report, the line is under the upload after that and starts `The upload before this one went through without this report`.
 7. A short drive shows speed and RPM on the dashboard.
 8. Only after a change to how the modem is sent a body: the upload size test, with the board in the car and the data link up. Type `u` in the monitor. It sends one zero-filled body each of 30, 62, 100, 170, 250 and 341 records and prints `[size] <bytes> bytes (<n> records) -> <code> in <ms> ms`. 200 means the size went through. -4 or -5 means the modem did not take the body. The Worker stores nothing from these. Logs marks them `size test`. A line that ends `sent without ?p=1 after -3` means the modem refused the request with the query and the body went again without it. With 200 on that line, Logs shows the body as 1 rejected: it is still the size test, and no reading is lost. The largest size that gets 200 every time is what `UPLOAD_BODY_BYTES` should be. On 2026-11-22 that was 62 records, in two runs.
 
@@ -145,14 +146,15 @@ Commit your work first, or git carries it into the old checkout. `secrets.h` is 
 - APN `america.bics` is confirmed for this SIM family (EIOTCLUB). It is `MODEM_APN` in `secrets.h`. The boot log prints `ATI` and the ICCID.
 - On this modem the `AT+CCLK` clock is already UTC, and GNSS positions arrive as decimal degrees, not NMEA. The firmware handles both.
 - The modem sometimes leaves every satellite count field of a valid fix empty (207 of 27,551 fix records on the first build 2 drives, all after a counted fix). The last count of the power-up stands in. Only a fix before the first count of a power-up is still stored with 0 satellites.
-- HTTPS uses the modem's own HTTP stack (`AT+HTTPINIT/HTTPPARA/HTTPDATA/HTTPACTION`) with TLS context 0 and SNI on. A code of 700 or more from `HTTPACTION` is a modem-side network or TLS error. The firmware then rechecks registration.
-- The TLS context skips server certificate checks (`authmode 0`), like the WiFi path. There is no pinning: without remote updates, a certificate change at Cloudflare would strand the logger until a reflash.
+- HTTPS uses the modem's own HTTP stack (`AT+HTTPINIT/HTTPPARA/HTTPDATA/HTTPACTION`) with TLS context 0, SNI on and server-certificate verification on: `AT+CSSLCFG="authmode",0,1`, `AT+CSSLCFG="ignorelocaltime",0,0` and `AT+CSSLCFG="cacert",0,"vette_gtsr4.pem"`. The root CA (GTS Root R4, the root of the current `workers.dev` chain, checked on 2026-12-30) is in `firmware/include/tls_ca.h` and is uploaded once to the modem's filesystem with `AT+CCERTDOWN` when `AT+CCERTLIST` does not already list it. It survives reboots; the SSL context settings do not, so they are reapplied when the modem restarts. A code of 700 or more from `HTTPACTION` is a modem-side network or TLS error; the firmware then rechecks registration. Any refused TLS setting or failed CA upload leaves uploads off; there is no insecure fallback.
+- The WiFi build (`atoms3`) uses `WiFiClientSecure::setCACert` with a bundle of GTS Root R4, GTS Root R1 and ISRG Root X1/X2, and never calls `setInsecure()`. Both paths verify the certificate chain and validity dates, so both need a sane clock: WiFi waits for SNTP, and the modem uses its own RTC (NITZ/GNSS via `AT+CTZU=1`). If the clock is not set, uploads wait rather than skipping verification. The roots are pinned in firmware, not fetched at runtime: a backend host on another CA, or a change of Cloudflare's issuing root, needs new roots in `include/tls_ca.h` and a reflash. That header explains how to inspect the live chain.
 - Serial logs go out UART0 via the onboard CH343 (`ARDUINO_USB_CDC_ON_BOOT=0`). If the monitor is silent, flip it to 1. A USB CDC build and the bench builds wait 1.5 s at power-up, so the monitor can open the port before the first line. The car build does not wait, since every second there is a second of the drive not logged. After a flash it starts before the monitor opens: press reset with the monitor open to see its first lines.
 - Nothing here tracks the SIM plan. A lapsed plan looks exactly like a parked car.
 
 ### Not verified on the road
 
-- Firmware build 3 ran in the car, parked, on 2026-11-22. The modem took an upload URL with the diagnostics query, the scan stopped at the paired CX after 3.3 s, and the size test ran twice. Build 4 only lowers the upload cap. Neither has been on a drive yet.
+- Firmware build 3 ran in the car, parked, on 2026-11-22. The modem took an upload URL with the diagnostics query, the scan stopped at the paired CX after 3.3 s, and the size test ran twice. Build 4 only lowers the upload cap. Neither build 4 nor build 5 has been on a drive yet.
+- Build 5's TLS verification on the car modem: the CA upload, the `AT+CSSLCFG` commands and a certificate-verified upload have not been exercised on this SIM7670G firmware. They follow the SIMCom A76xx manual, and the pinned GTS Root R4 was checked against the live `workers.dev` chain, but they still need the on-car check in step 5 of Flashing the car. The WiFi bundle has not been run against the live Worker from an AtomS3 either.
 - Firmware build 2 ran in the car for 11 drives on 2026-11-19 and 20: 453 km by the odometer, every reading stored once, none rejected. The bench run of 2026-11-18 passed all three drains before that. What those drives did not show is below.
 - Adapter matching by paired address (`NimBLEDevice::isBonded` against the CX's advertised address).
 - The probe a Bluetooth reconnect is owed, with real link drops at crank.
@@ -167,17 +169,19 @@ Commit your work first, or git carries it into the old checkout. `secrets.h` is 
 
 - GM Mode 22 data (oil life, trans fluid and filter life). The codes need research. The `>` console is the tool for it.
 - Over-the-air updates. Every firmware change is a laptop trip to the car.
-- Link-down records. The backend understands the no-link flag (`F_NO_LINK`), but the firmware (build 4) does not write such records. With no Bluetooth link to the CX, nothing is stored.
-- Alerts, a login system, TLS pinning, SIM plan tracking.
+- Link-down records. The backend understands the no-link flag (`F_NO_LINK`), but the firmware (build 5) does not write such records. With no Bluetooth link to the CX, nothing is stored.
+- Alerts, a login system, automatic CA rotation (the roots are pinned in firmware), SIM plan tracking.
 
 ## Backend
 
 ```bash
 cd backend
-npm install
+npm ci
 npx wrangler login
 npm run setup
 ```
+
+Needs Node.js 22.19 or newer (the requirement of `wrangler` 4; CI uses Node 24). `npm ci` installs the exact devDependency versions pinned in `package.json` and `package-lock.json`.
 
 `npm run setup` finds or creates the D1 database, loads `schema.sql`, checks that no schema change is missing, deploys the Worker, generates `DEVICE_TOKEN`, `MCP_SECRET` and `DASH_SECRET` once and stores them as Worker secrets, fills `INGEST_HOST` and `DEVICE_TOKEN` into `firmware/include/secrets.h`, writes the connector URL to `backend/.secrets/connector-url.txt` and the dashboard URL to `backend/.secrets/dashboard-url.txt`, and checks the live Worker. It is safe to re-run on a machine that holds `backend/.secrets/deploy.json`. When a wrangler step fails, setup prints only the cause, with the database id, account ids and login email masked. It never prints the D1 database list. Later code changes: `npm run deploy`.
 
@@ -252,6 +256,7 @@ npm run check:dash   # scripts/check-dash.mjs
 - The look-alike counts rows returned, not rows scanned. It says nothing about the real D1 cost of a query.
 - `npm run check:dash` runs `node --check` on the inline script of `src/dash.html`, then runs the page script in a stand-in browser against the real dashboard API on the test database. It opens all five views through their nav buttons and a trip from the list, on a desktop and on a touch phone width, and redraws the charts of each view for a new window width. It clicks every History preset and metric button, brings the page back from the background after 2 and after 7 minutes (on Overview and on a History preset), and ends the 15-minute pause with a tap. It opens a page older than the deployed one, a page whose drawing throws during a poll, and a live answer with a series the page does not know. Requests can be made to fail, to hang until the page gives them up after 30 s, or to get an answer from in front of the Worker, such as a Cloudflare error page. It fails when the page uses an element id that is not in the markup, throws an error that no check expects, or is left with two polls on the way. An element the markup hides, or makes invisible with an inline style, stays so until the page shows it, as in a browser. Each run builds in a folder of its own, so a second run in the same checkout, from a deploy for example, does not break it. The clock is pinned and the zone is America/Los_Angeles, so the result does not depend on the machine or the hour. Nothing else runs that script before a browser does. Layout still needs a real browser.
 - `npm run deploy` runs all three and deploys nothing when one fails.
+- CI (`.github/workflows/ci.yml`) runs the backend checks above, the firmware host tests, and PlatformIO builds of the `sim7670g` and `atoms3` environments on every push and pull request. The firmware build job copies `secrets.example.h` to `secrets.h` for the build only; no real secrets are used.
 
 ### Ingest rules
 
@@ -363,3 +368,16 @@ All tools are read-only. Answers are compact JSON. A tool that takes a trip id a
 - `get_history`: totals for a `period` (today, yesterday, last_7_days, last_30_days, this_month, last_month, this_year) or for `from` and `to` dates, with optional `group_by: "day"`. It reads only the rollups. The window is capped at 366 days. Next to the logged `distance_mi` it gives `odometer_distance_mi`, how far the car went in the window: the odometer from the first reading of the trips that began in it to the last reading inside it, plus what was logged inside the window outside that stretch, such as by trips across its start or end. The note says how much of that was logged when the two differ. `unlogged_mi` adds up the gaps before the trips that began in the window. The gap before the first of them may have been driven before the window, so it is not part of `odometer_distance_mi`, and the description tells Claude to give it apart. When `unlogged_mi` is not known, `unlogged_mi_at_least` adds up the gaps that are. `mpg_est_few_miles` marks an MPG from fewer than 25 logged miles. A trip row's fuel is null when no airflow readings came through.
 
 A trip is one session (one power-up of the logger) in which the engine ran. When the logger stopped sending while the engine was on, `list_trips` and `get_trip_summary` mark that trip `end_not_received`: its end, distance and fuel may still arrive after the next start.
+
+## Security notes for build 5
+
+- **Rotate `DEVICE_TOKEN`.** Before build 5 both firmware paths accepted any TLS certificate while sending `Authorization: Bearer <DEVICE_TOKEN>`. Treat the current token as exposed to a network attacker: deploy the Worker, flash build 5, then rotate the token as described under Rotating a secret (setup rewrites `secrets.h`, so flash again). The token was never committed, so rotation replaces the live value and no history change is needed.
+- **Deploy the Worker first.** Build 5 still uploads to any Worker that accepts the record format; the dashboard CSP and the wrangler 4 lockfile need `npm run deploy` from a machine with the owner's Cloudflare credentials. This tree does not deploy anything by itself.
+- **What is verified.** The CA chain was checked against live `workers.dev` on 2026-12-30. The firmware host tests cover the pinned PEM bundle. The backend tests cover the CSP hash and headers. The on-car modem TLS handshake still has to be confirmed on the car (Flashing the car, step 5) before relying on it.
+- **No history rewrite.** No git history was rewritten for this change. The earlier insecure-TLS firmware remains in history as it was.
+
+## License
+
+Copyright (c) 2026 Jaiveer Bassi.
+
+The code (firmware and backend) is licensed under the MIT License; see [LICENSE](LICENSE). Documentation, figures and any data in this repository are licensed under Creative Commons Attribution 4.0 International; see [LICENSE-CC-BY-4.0](LICENSE-CC-BY-4.0). The root CA certificates in `firmware/include/tls_ca.h` are public certificates reproduced verbatim from Google Trust Services and Let's Encrypt and remain the property of their issuers.

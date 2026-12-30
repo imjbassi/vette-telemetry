@@ -5,9 +5,11 @@
 // Written into byte 45 of every record. 0 = firmware from before this byte existed.
 // 2 = stage 1 (outage-proof queue, engine gate, install id). 3 = upload diagnostics, the
 // upload size test, the scan stops at the adapter, a fix keeps its satellite count. 4 =
-// uploads of at most 62 records, the largest body the size test got through. Raise it with
-// every flash that changes behavior, so the backend can tell which firmware wrote a session.
-#define FW_BUILD             4
+// uploads of at most 62 records, the largest body the size test got through. 5 = server
+// certificate verification on both upload paths (pinned roots in tls_ca.h), modem CA
+// upload, fail-closed TLS. Raise it with every flash that changes behavior, so the backend
+// can tell which firmware wrote a session.
+#define FW_BUILD             5
 
 // Desk build with a scripted adapter and a scripted network (env atoms3-bench).
 #ifndef BENCH
